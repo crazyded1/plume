@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Plume daily routine helper (no private keys, no auto-transactions).
+- Opens required URLs in your default browser
+- Walks you through steps (spin -> stake 1 PLUME -> swap -> swap back)
+- Collects notes + tx hashes
+- Writes a daily report (MD + JSON)
+
+Run:
+  python3 plume_daily.py
+"""
+
+import json
+import os
+import sys
+import time
+import webbrowser
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from typing import Optional
+
+
+DAILY_SPIN_URL = "https://portal.plume.org/daily-spin"
+
+ROOSTER_SWAP_URL = (
+    "https://app.rooster.trade/swap"
+    "?input=0x0000000000000000000000000000000000000000"
+    "&output=0xdddD73F5Df1F0DC31373357beAC77545dC5A6f3F"
+)
+
+AMBIENT_SWAP_URL = (
+    "https://plume.ambient.finance/swap/"
+    "chain=0x18232"
+    "&tokenA=0x0000000000000000000000000000000000000000"
+    "&tokenB=0xdddD73F5Df1F0DC31373357beAC77545dC5A6f3F"
+)
+
+PUSD_ADDRESS = "0xdddD73F5Df1F0DC31373357beAC77545dC5A6f3F"
+PLUME_NATIVE_PLACEHOLDER = "0x0000000000000000000000000000000000000000"
+CHAIN_HEX = "0x18232"
+
+STAKE_AMOUNT_PLUME = "1.0"  # fixed per your requirement
+
+
+@dataclass
+class DailyResult:
+    date_local: str
+    chain_hex_expected: str
+    spin_done: bool = False
+    spin_result: Optional[str] = None
+    spin_tx_hash: Optional[str] = None
+
+    stake_done: bool = False
+    validator: Optional[str] = None
+    stake_amount_plume: str = STAKE_AMOUNT_PLUME
+    stake_tx_hash: Optional[str] = None
+
+    rooster_swap_done: bool = False
+    rooster_swap_amount_plume: Optional[str] = None
+    rooster_slippage: Optional[str] = None
+    rooster_tx_hash: Optional[str] = None
+
+    ambient_swap_done: bool = False
+    ambient_swap_amount_pusd: Optional[str] = None
+    ambient_slippage: Optional[str] = None
+    ambient_tx_hash: Optional[str] = None
+
+    notes: Optional[str] = None
+
+
+def open_and_pause(url: str, title: str) -> None:
+    print("\n" + "=" * 72)
+    print(title)
+    print("Открываю:", url)
+    print("=" * 72)
+    try:
+        webbrowser.open(url, new=2)
+    except Exception as e:
+        print("Не удалось открыть браузер автоматически:", e)
+        print("Откройте вручную:", url)
+    input("Нажмите Enter, когда страница открыта и вы готовы продолжить...")
+
+
+def ask(prompt: str, allow_empty: bool = False) -> str:
+    while True:
+        val = input(prompt).strip()
+        if val or allow_empty:
+            return val
+        print("Пустое значение. Повторите ввод.")
+
+
+def safety_block(step_name: str) -> None:
+    print("\n[Контроль безопасности перед подтверждением транзакции]")
+    print(f"- Шаг: {step_name}")
+    print(f"- Проверьте сеть в кошельке: Plume (ожидаем chain={CHAIN_HEX})")
+    print(f"- Проверьте токены/адреса: PLUME(nat)={PLUME_NATIVE_PLACEHOLDER}, pUSD={PUSD_ADDRESS}")
+    print("- Проверьте сумму, комиссию, price impact, slippage")
+    print("- Если предлагается Unlimited approval: используйте allowance ровно под сумму (если возможно)")
+    input("Если всё проверено — нажмите Enter для продолжения...")
+
+
+def write_reports(res: DailyResult, out_dir: str = ".") -> None:
+    date_tag = res.date_local.split(" ")[0]
+    md_path = os.path.join(out_dir, f"plume_daily_{date_tag}.md")
+    json_path = os.path.join(out_dir, f"plume_daily_{date_tag}.json")
+
+    md = []
+    md.append(f"# Plume Daily Report — {res.date_local}\n")
+    md.append(f"- Expected chain: `{res.chain_hex_expected}`\n")
+
+    md.append("## 1) Daily Spin\n")
+    md.append(f"- Done: **{res.spin_done}**\n")
+    md.append(f"- Result: `{res.spin_result or ''}`\n")
+    md.append(f"- TX: `{res.spin_tx_hash or ''}`\n")
+
+    md.append("\n## 2) Stake 1 PLUME\n")
+    md.append(f"- Done: **{res.stake_done}**\n")
+    md.append(f"- Validator: `{res.validator or ''}`\n")
+    md.append(f"- Amount: `{res.stake_amount_plume}` PLUME\n")
+    md.append(f"- TX: `{res.stake_tx_hash or ''}`\n")
+
+    md.append("\n## 3) Swap PLUME → pUSD (Rooster)\n")
+    md.append(f"- Done: **{res.rooster_swap_done}**\n")
+    md.append(f"- Amount (PLUME): `{res.rooster_swap_amount_plume or ''}`\n")
+    md.append(f"- Slippage: `{res.rooster_slippage or ''}`\n")
+    md.append(f"- TX: `{res.rooster_tx_hash or ''}`\n")
+
+    md.append("\n## 4) Swap pUSD → PLUME (Ambient)\n")
+    md.append(f"- Done: **{res.ambient_swap_done}**\n")
+    md.append(f"- Amount (pUSD): `{res.ambient_swap_amount_pusd or ''}`\n")
+    md.append(f"- Slippage: `{res.ambient_slippage or ''}`\n")
+    md.append(f"- TX: `{res.ambient_tx_hash or ''}`\n")
+
+    md.append("\n## Notes\n")
+    md.append(res.notes or "")
+
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(md).strip() + "\n")
+
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(asdict(res), f, ensure_ascii=False, indent=2)
+
+    print("\nГотово. Отчёты сохранены:")
+    print(" -", md_path)
+    print(" -", json_path)
+
+
+def main() -> int:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    res = DailyResult(date_local=now, chain_hex_expected=CHAIN_HEX)
+
+    print("=" * 72)
+    print("Plume Daily Helper (без приватных ключей, без автотранзакций)")
+    print("Порядок: Spin -> Stake 1 PLUME -> Swap (Rooster) -> Swap back (Ambient)")
+    print("=" * 72)
+    print("ВАЖНО: не вводите и не передавайте приватные ключи / seed phrase / keystore.\n")
+
+    # Step 1: Daily Spin
+    open_and_pause(DAILY_SPIN_URL, "ШАГ 1 — Daily Spin (1 раз)")
+    res.spin_done = ask("Spin выполнен? (y/n): ").lower().startswith("y")
+    res.spin_result = ask("Что выпало (кратко): ", allow_empty=True) or None
+    res.spin_tx_hash = ask("TX hash (если был, иначе Enter): ", allow_empty=True) or None
+
+    # Step 2: Stake
+    print("\nШАГ 2 — Stake 1 PLUME")
+    print("Откройте в portal.plume.org раздел стейкинга/валидаторов и выберите валидатора вручную.")
+    input("Нажмите Enter, когда вы на странице стейкинга...")
+    res.validator = ask("Имя/адрес валидатора (как вы его видите): ", allow_empty=True) or None
+    print(f"Целевая сумма стейка: {STAKE_AMOUNT_PLUME} PLUME")
+    safety_block("Stake 1 PLUME")
+    res.stake_done = ask("Stake транзакция отправлена/выполнена? (y/n): ").lower().startswith("y")
+    res.stake_tx_hash = ask("Stake TX hash (если есть, иначе Enter): ", allow_empty=True) or None
+
+    # Step 3: Swap PLUME -> pUSD (Rooster)
+    open_and_pause(ROOSTER_SWAP_URL, "ШАГ 3 — Swap PLUME → pUSD (Rooster)")
+    print(f"Проверьте, что Output token = pUSD и адрес = {PUSD_ADDRESS}")
+    res.rooster_swap_amount_plume = ask("Сумма свапа (PLUME): ", allow_empty=True) or None
+    res.rooster_slippage = ask("Slippage (например 0.5%): ", allow_empty=True) or None
+    safety_block("Rooster swap PLUME → pUSD")
+    res.rooster_swap_done = ask("Rooster swap выполнен? (y/n): ").lower().startswith("y")
+    res.rooster_tx_hash = ask("Rooster TX hash (если есть, иначе Enter): ", allow_empty=True) or None
+
+    # Step 4: Swap pUSD -> PLUME (Ambient)
+    open_and_pause(AMBIENT_SWAP_URL, "ШАГ 4 — Swap pUSD → PLUME (Ambient)")
+    print("Если направление не pUSD→PLUME — разверните (flip).")
+    print(f"Проверьте pUSD address = {PUSD_ADDRESS} и сеть chain={CHAIN_HEX}.")
+    res.ambient_swap_amount_pusd = ask("Сумма свапа (pUSD): ", allow_empty=True) or None
+    res.ambient_slippage = ask("Slippage (например 0.5%): ", allow_empty=True) or None
+    safety_block("Ambient swap pUSD → PLUME")
+    res.ambient_swap_done = ask("Ambient swap выполнен? (y/n): ").lower().startswith("y")
+    res.ambient_tx_hash = ask("Ambient TX hash (если есть, иначе Enter): ", allow_empty=True) or None
+
+    res.notes = ask("Доп. заметки (Enter если нет): ", allow_empty=True) or None
+
+    write_reports(res)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
